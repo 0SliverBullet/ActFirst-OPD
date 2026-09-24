@@ -5,11 +5,14 @@ Trainer Class
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import sys
 import time
 import traceback
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Dict, List, Tuple
 
 import pandas as pd
@@ -76,40 +79,71 @@ class Trainer:
         """Train the model."""
         train_start_step = self.train_step_num
         train_start_time = time.time()
-        while self.train_step_num < self.total_steps:
-            try:
-                metrics = {}
-                # sample may be blocked due to explorer does not generate enough data
-                self.logger.info(f"Sample data for step {self.train_step_num + 1} started.")
-                sample_task = asyncio.create_task(self._sample_data())
-                while not sample_task.done():
-                    # sync weight to make sure the explorer can continue to explore and generate enough data
+        completion_path = Path(self.config.checkpoint_job_dir) / "training_complete.json"
+        completion_path.unlink(missing_ok=True)
+        sample_task = None
+        try:
+            while self.train_step_num < self.total_steps:
+                try:
+                    metrics = {}
+                    # sample may be blocked due to explorer does not generate enough data
+                    self.logger.info(f"Sample data for step {self.train_step_num + 1} started.")
+                    sample_task = asyncio.create_task(self._sample_data())
+                    while not sample_task.done():
+                        # sync weight to make sure the explorer can continue to explore and generate enough data
+                        if await self.need_sync():
+                            metrics.update(await self.sync_weight())
+                        await asyncio.sleep(1)
+                    exps, sample_metrics, repr_samples = await sample_task
+                    metrics.update(sample_metrics)
+                    self.logger.info(f"Sample data for step {self.train_step_num + 1} finished.")
+                    metrics.update(await self.train_step(exps))
                     if await self.need_sync():
                         metrics.update(await self.sync_weight())
-                    await asyncio.sleep(1)
-                exps, sample_metrics, repr_samples = await sample_task
-                metrics.update(sample_metrics)
-                self.logger.info(f"Sample data for step {self.train_step_num + 1} finished.")
-                metrics.update(await self.train_step(exps))
-                if await self.need_sync():
-                    metrics.update(await self.sync_weight())
-                if self.need_save():
-                    metrics.update(
-                        self.save_checkpoint(save_as_hf=self.save_hf_checkpoint == "always")
-                    )
-                if self.config.trainer.enable_preview:
-                    self._log_experiences(repr_samples)
-                self._add_and_log_progress_metrics(metrics, train_start_step, train_start_time)
-                self.monitor.log(metrics, self.train_step_num)
-            except StopAsyncIteration:
-                self.logger.info("No more samples to train. Stopping training.")
-                break
-            except Exception:
-                self.logger.error(f"Error in Trainer:\n{traceback.format_exc()}")
-                break
+                    if self.need_save():
+                        metrics.update(
+                            self.save_checkpoint(save_as_hf=self.save_hf_checkpoint == "always")
+                        )
+                    if self.config.trainer.enable_preview:
+                        self._log_experiences(repr_samples)
+                    self._add_and_log_progress_metrics(metrics, train_start_step, train_start_time)
+                    self.monitor.log(metrics, self.train_step_num)
+                except StopAsyncIteration:
+                    self.logger.info("No more samples to train. Stopping training.")
+                    break
 
-        self.save_checkpoint(block_until_saved=True, save_as_hf=self.save_hf_checkpoint != "never")
-        await self.synchronizer.set_trainer_status.remote(RunningStatus.STOPPED)
+            if math.isfinite(self.total_steps) and self.train_step_num < self.total_steps:
+                raise RuntimeError(
+                    f"Training stopped after {self.train_step_num}/{self.total_steps} updates"
+                )
+            self.save_checkpoint(
+                block_until_saved=True, save_as_hf=self.save_hf_checkpoint != "never"
+            )
+        except Exception:
+            self.logger.error(f"Error in Trainer:\n{traceback.format_exc()}")
+            raise
+        finally:
+            execution_failed = sys.exc_info()[0] is not None
+            if sample_task is not None:
+                if not sample_task.done():
+                    sample_task.cancel()
+                await asyncio.gather(sample_task, return_exceptions=True)
+            try:
+                await self.synchronizer.set_trainer_status.remote(RunningStatus.STOPPED)
+            except Exception:
+                self.logger.error(f"Trainer status cleanup failed:\n{traceback.format_exc()}")
+                if not execution_failed:
+                    raise
+
+        completion = {
+            "complete": True,
+            "completed_updates": self.train_step_num,
+            "expected_updates": self.total_steps if math.isfinite(self.total_steps) else None,
+            "finished_unix": time.time(),
+        }
+        temporary_path = completion_path.with_suffix(".json.tmp")
+        temporary_path.write_text(json.dumps(completion, indent=2) + "\n")
+        temporary_path.replace(completion_path)
         self.logger.info("--------------------\n> Trainer finished.\n--------------------")
         return self.config.trainer.name
 

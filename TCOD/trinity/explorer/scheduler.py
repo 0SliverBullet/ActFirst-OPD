@@ -1,12 +1,14 @@
 """Scheduler for rollout tasks."""
 
 import asyncio
+import math
 import os
 import re
 import time
 import traceback
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
+from numbers import Real
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -75,12 +77,15 @@ def bootstrap_metric(
     return [(np.mean(lst), np.std(lst)) for lst in bootstrap_metric_lsts]
 
 
-def calculate_task_level_metrics(metrics: List[Dict], is_eval: bool) -> Dict[str, float]:
+def calculate_task_level_metrics(
+    metrics: List[Dict], is_eval: bool, expected_runs: Optional[int] = None
+) -> Dict[str, float]:
     """Calculate task level metrics (mean) from multiple runs of the same task.
 
     Args:
         metrics (`List[Dict]`): A list of metric dictionaries from multiple runs of the same task.
         is_eval (`bool`): Whether this is an evaluation task.
+        expected_runs (`Optional[int]`): Required runs for complete evaluation metrics.
 
     Returns:
         `Dict[str, float]`: A dictionary of aggregated metrics, where each metric is averaged over all runs.
@@ -94,7 +99,7 @@ def calculate_task_level_metrics(metrics: List[Dict], is_eval: bool) -> Dict[str
         for key, value in m.items():
             if key.startswith("_"):
                 continue
-            if isinstance(value, (int, float)):
+            if isinstance(value, Real):
                 aggregated_metrics[key].append(value)
                 if isinstance(run_id, (int, float)) and "time/" not in key:
                     run_metric_values[key][int(run_id)] = float(value)
@@ -106,6 +111,18 @@ def calculate_task_level_metrics(metrics: List[Dict], is_eval: bool) -> Dict[str
                 continue
 
             n_values = len(values)
+            if (
+                not all(math.isfinite(value) for value in values)
+                or (expected_runs is not None and n_values != expected_runs)
+                or (
+                    run_metric_values.get(key)
+                    and len(run_metric_values[key]) != n_values
+                )
+            ):
+                # Keep incomplete metrics invalid through task aggregation;
+                # averaging their available runs would hide missing outcomes.
+                result[key] = float("nan")
+                continue
             result[key] = float(np.mean(values))
             result[f"{key}/mean@{n_values}"] = np.mean(values)
             result[f"{key}/std@{n_values}"] = np.std(values)
@@ -541,7 +558,11 @@ class Scheduler:
                 # calculate task level metrics
                 task_status = Status(
                     ok=all_success,
-                    metrics=[calculate_task_level_metrics(task_metrics, task.task.is_eval)],
+                    metrics=[
+                        calculate_task_level_metrics(
+                            task_metrics, task.task.is_eval, expected_runs=task.task.repeat_times
+                        )
+                    ],
                 )
                 self.completed_tasks[task.batch_id].appendleft((task_status, task_experiences))
                 self.logger.debug(f"Task completed (batch_id {task.batch_id}).")

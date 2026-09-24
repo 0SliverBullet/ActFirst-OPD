@@ -5,7 +5,6 @@ This shared rollout implements wo-ID and ActionCompletion ActFirst. Evaluation u
 ``OPD_webshop_workflow`` so the reported benchmark protocol remains unchanged.
 """
 
-import asyncio
 import json
 import os
 import re
@@ -14,6 +13,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from trinity.common.experience import Experience
 from trinity.common.models.model import ModelWrapper
+from trinity.common.models.action_first import (
+    action_first_generation_scope,
+    create_action_first_task,
+)
 from trinity.common.workflows import WORKFLOWS, Task
 from trinity.common.workflows.envs.TCOD.webshop.OPD_workflow import (
     OnPolicyDistillVerlAgentWebshopWorkflow,
@@ -338,6 +341,7 @@ class ActionFirstOpdWebshopWorkflow(OnPolicyDistillVerlAgentWebshopWorkflow):
         match = re.search(r"<action>(.*?)</action>", response_text or "", re.S)
         return match.group(1).strip() if match else ""
 
+    @action_first_generation_scope
     async def _run_episode(self, session_id: int, run_id: int) -> List[Experience]:
         episode_start = time.time()
         self.env.reset(session=session_id)
@@ -455,7 +459,7 @@ class ActionFirstOpdWebshopWorkflow(OnPolicyDistillVerlAgentWebshopWorkflow):
                 available_actions=formatted_actions,
                 turn=r + 1,
             )
-            delayed_task = asyncio.create_task(
+            delayed_task = create_action_first_task(
                 self._generate_delayed_reasoning_response(
                     turn=r + 1,
                     messages=delayed_messages,

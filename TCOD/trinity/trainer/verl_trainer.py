@@ -139,7 +139,8 @@ class CheckpointMonitor:
 
     async def notify_finished(self, step: int, is_state_dict: bool = False):
         async with self.condition:
-            self.saving_count -= 1
+            if self.save_strategy != SaveStrategy.UNRESTRICTED:
+                self.saving_count -= 1
             self.condition.notify_all()
         if is_state_dict:
             self.state_dict_counter[step] -= 1
@@ -157,6 +158,13 @@ class CheckpointMonitor:
                 and self.state_dict_counter[step] == 0
             ):
                 self.update_latest_checkpoint_step(step)
+
+    async def notify_failed(self):
+        """Release the writer slot without marking its checkpoint complete."""
+        async with self.condition:
+            if self.save_strategy != SaveStrategy.UNRESTRICTED:
+                self.saving_count -= 1
+            self.condition.notify_all()
 
     @classmethod
     def get_actor(
@@ -452,12 +460,12 @@ class VerlPPOTrainerWrapper(RayPPOTrainer, TrainEngineWrapper):
         batch = to_data_proto(batch_exps, self.pad_token_id, self.logger)  # type: ignore
         batch = self.post_process_batch(batch)
         metrics = {}
-        self.global_steps += 1
+        next_step = self.global_steps + 1
         timing_raw = {}
 
         with marked_timer("step", timing_raw):
             batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
-            batch.meta_info["global_steps"] = self.global_steps
+            batch.meta_info["global_steps"] = next_step
             batch.meta_info["total_steps"] = self.total_training_steps
 
             if self.algorithm.can_balance_batch and self.config.trainer.balance_batch:
@@ -486,9 +494,9 @@ class VerlPPOTrainerWrapper(RayPPOTrainer, TrainEngineWrapper):
                         policy_loss_config=self.config.actor_rollout_ref.actor.policy_loss,
                     )
             else:  # Recompute old_log_probs  TODO: to be check
-                if (batch.meta_info["model_versions"] != self.global_steps - 1).any():
+                if (batch.meta_info["model_versions"] != next_step - 1).any():
                     self.logger.warning(
-                        f"model_versions mismatch: {batch.meta_info['model_versions']} vs {self.global_steps - 1}"
+                        f"model_versions mismatch: {batch.meta_info['model_versions']} vs {next_step - 1}"
                     )
                 with marked_timer("old_log_prob", timing_raw, color="blue"):
                     old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
@@ -568,7 +576,7 @@ class VerlPPOTrainerWrapper(RayPPOTrainer, TrainEngineWrapper):
             # implement critic warmup
             if (
                 not self.algorithm.use_critic
-                or self.config.trainer.critic_warmup <= self.global_steps
+                or self.config.trainer.critic_warmup <= next_step
             ):
                 # update actor
                 with marked_timer("update_actor", timing_raw, color="red"):
@@ -585,6 +593,7 @@ class VerlPPOTrainerWrapper(RayPPOTrainer, TrainEngineWrapper):
             compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus)
         )
 
+        self.global_steps = next_step
         return metrics
 
     def save_checkpoint(self, block_until_saved: bool = False, save_as_hf: bool = False) -> None:

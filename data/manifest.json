@@ -49,20 +49,31 @@
       "benchmark": "alfworld",
       "path": "alfworld/reference.jsonl.gz",
       "role": "reference",
-      "rows": 3392,
-      "turns": 24965,
-      "size_bytes": 2790767,
-      "sha256": "c229980162d51a36a563146d96e5afec6e96739a36b9ca4d601cda7fe168b623",
-      "uncompressed_size_bytes": 56192157,
-      "uncompressed_sha256": "080236ee536e48a3876d7cbaeeb8811383195d8066e2dad9b3c867256b655278",
-      "source_file": "alfworld_data/train_expert_action_2_with_obs.jsonl",
-      "source_sha256": "e727981e028bb07949c96d6487ad2f2e38b07de82363ff2cefc439ada41b060b",
+      "rows": 3553,
+      "turns": 26149,
+      "size_bytes": 2909429,
+      "sha256": "c190138481510a7e681d6cce64c61c3f17415bd9f3944f01f60edf4b1f308619",
+      "uncompressed_size_bytes": 58567242,
+      "uncompressed_sha256": "5f5f94ca957ced4a1f5c600d0720a63b50e41101b0da585f7a3a5f14914667cb",
       "expert_sources": {
         "train_expert.jsonl": 2482,
         "GiGPO-Qwen2.5-7B-ALFWorld-pass@10": 372,
         "Qwen3-8B-SFT-GiGPO-pass@10": 283,
-        "train_expert_action.jsonl": 255
-      }
+        "train_expert_action.jsonl": 255,
+        "official_pddl_walkthrough_ddmin": 161
+      },
+      "sources": [
+        {
+          "source_file": "alfworld_data/train_expert_action_2_with_obs.jsonl",
+          "source_sha256": "e727981e028bb07949c96d6487ad2f2e38b07de82363ff2cefc439ada41b060b",
+          "selected_rows": 3392
+        },
+        {
+          "source": "official_pddl_walkthrough_ddmin",
+          "source_sha256": "24367fd969efaa7261ae480e5b42d87fd0aa8730d92a399d33448b6e1836a393",
+          "selected_rows": 161
+        }
+      ]
     },
     {
       "benchmark": "webshop",

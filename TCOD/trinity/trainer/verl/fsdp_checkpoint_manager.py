@@ -21,7 +21,7 @@ import os
 import threading
 import warnings
 from dataclasses import asdict
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 import ray
 import torch
@@ -75,6 +75,7 @@ class FSDPCheckpointManager(OldFSDPCheckpointManager):
         self._optimizer_state_dict_thread = None
         self._extra_state_dict_thread = None
         self._save_model_thread = None
+        self._save_errors = []
         self.latest_model_save_step = None
         self.latest_optimizer_save_step = None
         self.latest_extra_state_save_step = None
@@ -120,25 +121,54 @@ class FSDPCheckpointManager(OldFSDPCheckpointManager):
         thread = getattr(self, thread_name)
         if thread is not None:
             thread.join()
+        self._raise_save_errors()
 
         def _save():
-            runtime_context = ray.get_runtime_context()
-            node_id = runtime_context.get_node_id()
-            job_id = runtime_context.get_job_id()
-            ray.get(self.checkpoint_monitor.notify_started.remote(node_id=node_id, job_id=job_id))
             torch.save(obj, path)
             log_with_rank(
                 f"Saved {prefix} to {os.path.abspath(path)}",
                 rank=self.rank,
                 logger=logger,
             )
-            ray.get(self.checkpoint_monitor.notify_finished.remote(global_step, is_state_dict))
 
         thread = threading.Thread(
-            target=_save,
+            target=self._run_save_thread,
+            args=(_save, global_step, is_state_dict),
         )
         thread.start()
         setattr(self, thread_name, thread)
+
+    def _run_save_thread(
+        self, save: Callable[[], None], global_step: int, is_state_dict: bool = False
+    ) -> None:
+        try:
+            runtime_context = ray.get_runtime_context()
+            ray.get(
+                self.checkpoint_monitor.notify_started.remote(
+                    node_id=runtime_context.get_node_id(), job_id=runtime_context.get_job_id()
+                )
+            )
+        except Exception as error:
+            self._save_errors.append(error)
+            return
+
+        try:
+            save()
+        except Exception as error:
+            self._save_errors.append(error)
+            try:
+                ray.get(self.checkpoint_monitor.notify_failed.remote())
+            except Exception as notify_error:
+                self._save_errors.append(notify_error)
+        else:
+            try:
+                ray.get(self.checkpoint_monitor.notify_finished.remote(global_step, is_state_dict))
+            except Exception as error:
+                self._save_errors.append(error)
+
+    def _raise_save_errors(self) -> None:
+        if self._save_errors:
+            raise RuntimeError("Background checkpoint saving failed") from self._save_errors[0]
 
     def _save_model(self, local_path, global_step) -> bool:
         """
@@ -362,16 +392,11 @@ class FSDPCheckpointManager(OldFSDPCheckpointManager):
 
             if self._save_model_thread is not None:
                 self._save_model_thread.join()
+            self._raise_save_errors()
 
             state_dict = {k: v.to(torch.bfloat16) for k, v in state_dict.items()}
 
             def _save_hf_model_thread_target():
-                runtime_context = ray.get_runtime_context()
-                node_id = runtime_context.get_node_id()
-                job_id = runtime_context.get_job_id()
-                ray.get(
-                    self.checkpoint_monitor.notify_started.remote(node_id=node_id, job_id=job_id)
-                )
                 save_model.save_pretrained(hf_local_path, state_dict=state_dict)
                 log_with_rank(
                     f"Saved hf_model to {os.path.abspath(hf_local_path)}",
@@ -379,10 +404,10 @@ class FSDPCheckpointManager(OldFSDPCheckpointManager):
                     logger=logger,
                     log_only_rank_0=True,
                 )
-                ray.get(self.checkpoint_monitor.notify_finished.remote(global_step))
 
             self._save_model_thread = threading.Thread(
-                target=_save_hf_model_thread_target,
+                target=self._run_save_thread,
+                args=(_save_hf_model_thread_target, global_step),
             )
             self._save_model_thread.start()
 
@@ -539,3 +564,4 @@ class FSDPCheckpointManager(OldFSDPCheckpointManager):
             self._extra_state_dict_thread.join()
         if self._save_model_thread is not None:
             self._save_model_thread.join()
+        self._raise_save_errors()

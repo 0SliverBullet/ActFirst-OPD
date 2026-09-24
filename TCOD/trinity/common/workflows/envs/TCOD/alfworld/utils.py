@@ -60,7 +60,7 @@ For example your output should be like this:
 """
 
 ALFWORLD_TEMPLATE_NO_HIS = """
-You are an expert agent operating in the ALFRED Embodied Environment.
+You are an expert agent operating in the ALFRED Embodied Environment. Your task is to: {task_description}
 Your current observation is: {current_observation}
 Your admissible actions of the current situation are: [{admissible_actions}].
 
@@ -81,7 +81,7 @@ Once you've finished your reasoning, you should choose an admissible action for 
 """
 
 ALFWORLD_ACTION_FIRST_TEMPLATE_NO_HIS = """
-You are an expert agent operating in the ALFRED Embodied Environment.
+You are an expert agent operating in the ALFRED Embodied Environment. Your task is to: {task_description}
 Your current observation is: {current_observation}
 Your admissible actions of the current situation are: [{admissible_actions}].
 
@@ -236,6 +236,7 @@ def build_alfworld_turn_messages(
     while True:
         if len(selected_history) == 0:
             user_content = template_no_his.format(
+                task_description=task_description,
                 current_observation=current_observation,
                 admissible_actions=admissible_actions,
             )
@@ -484,5 +485,4 @@ def _create_alfworld_env(game_file_path: str):
             f"Error creating AlfWorld env: {e}. "
             "Ensure alfworld is installed: https://github.com/alfworld/alfworld"
         ) from e
-
 

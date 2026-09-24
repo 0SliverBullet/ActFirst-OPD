@@ -604,23 +604,23 @@ class AlgorithmConfig:
     sample_strategy_args: Optional[dict] = None
 
     advantage_fn: Optional[str] = None  # "ppo"
-    # If not set, use AdvantageFn.default_args()
+    # Missing keys use AdvantageFn.default_args()
     advantage_fn_args: Optional[dict] = None
 
     kl_penalty_fn: Optional[str] = None  # "none"  # set to "none" to disable kl penalty in reward
-    # If not set, use kl_penalty_fn.default_args()
+    # Missing keys use kl_penalty_fn.default_args()
     kl_penalty_fn_args: Optional[dict] = None
 
     policy_loss_fn: Optional[str] = None  # "ppo"
-    # If not set, use PolicyLossFn.default_args()
+    # Missing keys use PolicyLossFn.default_args()
     policy_loss_fn_args: Optional[dict] = None
 
     kl_loss_fn: Optional[str] = None  # "k2"  # set to "none" to disable kl loss
-    # If not set, use kl_loss_fn.default_args()
+    # Missing keys use kl_loss_fn.default_args()
     kl_loss_fn_args: Optional[dict] = None
 
     entropy_loss_fn: Optional[str] = None  # "default"
-    # If not set, use entropy_loss_fn.default_args()
+    # Missing keys use entropy_loss_fn.default_args()
     entropy_loss_fn_args: Optional[dict] = None
 
     # aggregation mode for losses: 'token-mean' or 'seq-mean-token-sum' or 'seq-mean-token-mean' or 'seq-mean-token-sum-norm'

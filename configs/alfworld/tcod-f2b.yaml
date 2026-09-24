@@ -16,6 +16,7 @@ algorithm:
   optimizer:
     lr: 1.0e-06
   policy_loss_fn_args:
+    clip_range: 0.2
     loss_agg_mode: seq-mean-token-mean
 model:
   model_path: ${STUDENT_MODEL}

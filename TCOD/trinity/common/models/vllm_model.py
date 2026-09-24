@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import os
+import sys
 import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -15,7 +16,11 @@ from transformers import AutoProcessor
 
 from trinity.common.config import InferenceModelConfig
 from trinity.common.experience import Experience
-from trinity.common.models.action_first import ActionFirstCommit, parse_committed_action
+from trinity.common.models.action_first import (
+    ActionFirstCommit,
+    parse_committed_action,
+    wait_for_generation_cleanup,
+)
 from trinity.common.models.mm_utils import (
     build_multi_modal_inputs,
     convert_messages_to_mm_format,
@@ -277,6 +282,7 @@ class vLLMRolloutModel(BaseInferenceModel):
         assistant_prefix: str = "<action>",
         action_end: str = "</action>",
         lora_request=None,
+        stream_id: Optional[str] = None,
         **kwargs,
     ) -> ActionFirstCommit:
         """Start generation and return after ``action_end`` is observed.
@@ -306,7 +312,7 @@ class vLLMRolloutModel(BaseInferenceModel):
 
         kwargs["output_kind"] = RequestOutputKind.CUMULATIVE
         self.request_id += 1
-        stream_id = f"action-first-{self.request_id}"
+        stream_id = stream_id or f"action-first-{self.request_id}"
         stream = self.async_llm.generate(
             request_id=stream_id,
             prompt={"prompt_token_ids": token_ids},
@@ -337,7 +343,13 @@ class vLLMRolloutModel(BaseInferenceModel):
                 prompt_token_ids=token_ids,
             )
         )
-        return await commit_future
+        try:
+            return await asyncio.shield(commit_future)
+        except BaseException as exc:
+            await wait_for_generation_cleanup(
+                self.abort_action_first_chat(stream_id), original_error=exc
+            )
+            raise
 
     async def finish_action_first_chat(self, stream_id: str) -> Experience:
         """Return the final Experience for an action-first stream."""
@@ -345,9 +357,43 @@ class vLLMRolloutModel(BaseInferenceModel):
         if state is None:
             raise KeyError(f"Unknown action-first stream id: {stream_id}")
         try:
-            return await state["final_future"]
+            result = await asyncio.shield(state["final_future"])
+            await asyncio.shield(state["task"])
+            return result
         finally:
-            self._action_first_streams.pop(stream_id, None)
+            await wait_for_generation_cleanup(
+                self.abort_action_first_chat(stream_id), original_error=sys.exc_info()[1]
+            )
+
+    async def abort_action_first_chat(self, stream_id: str) -> None:
+        """Cancel the producer, release engine work, and forget the stream."""
+        state = self._action_first_streams.pop(stream_id, None)
+        if state is None:
+            return
+        task = state["task"]
+        unfinished = not task.done()
+        if unfinished:
+            task.cancel()
+        for name in ("commit_future", "final_future"):
+            if not state[name].done():
+                state[name].cancel()
+        try:
+            if unfinished:
+                await self._abort_generation(stream_id)
+        finally:
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _abort_generation(self, request_id: str) -> None:
+        result = self.async_llm.abort(request_id)
+        if inspect.isawaitable(result):
+            await result
+
+    async def _close_generation_stream(self, stream, request_id: str, finished: bool) -> None:
+        try:
+            if not finished:
+                await self._abort_generation(request_id)
+        finally:
+            await stream.aclose()
 
     async def encode_text(self, text: str, add_special_tokens: bool = False) -> List[int]:
         """Tokenize text with the rollout model tokenizer."""
@@ -810,6 +856,11 @@ class vLLMRolloutModel(BaseInferenceModel):
                 },
             )
             final_future.set_result(experience)
+        except asyncio.CancelledError:
+            for future in (commit_future, final_future):
+                if not future.done():
+                    future.cancel()
+            raise
         except Exception as exc:
             if not commit_future.done():
                 commit_future.set_result(
@@ -865,6 +916,13 @@ class vLLMRolloutModel(BaseInferenceModel):
                     },
                 )
                 final_future.set_result(experience)
+        finally:
+            await wait_for_generation_cleanup(
+                self._close_generation_stream(
+                    stream, stream_id, last_output is not None and last_output.finished
+                ),
+                original_error=sys.exc_info()[1],
+            )
 
     async def chat_mm(
         self, messages: List[Dict], images: List[Image.Image], videos: List[np.ndarray], **kwargs
@@ -1093,21 +1151,26 @@ class vLLMRolloutModel(BaseInferenceModel):
     async def _generate_internal(self, prompt: Any, lora_request=None, **kwargs) -> Any:
         # Send the request to the LLM engine.
         self.request_id += 1
+        request_id = str(self.request_id)
         stream = self.async_llm.generate(
-            request_id=str(self.request_id),
+            request_id=request_id,
             prompt=prompt,
             sampling_params=self._create_sampling_params(**kwargs),
             lora_request=lora_request,
         )
 
-        # Consume the stream until the request is finished.
-        async for request_output in stream:
-            if request_output.finished:
-                # Bypass the original full prompt.
-                # request_output.prompt = request.prompt
-                return request_output
-
-        raise RuntimeError("[vLLM] The request is not finished. This should not happen.")
+        finished = False
+        try:
+            async for request_output in stream:
+                if request_output.finished:
+                    finished = True
+                    return request_output
+            raise RuntimeError("[vLLM] The request is not finished. This should not happen.")
+        finally:
+            await wait_for_generation_cleanup(
+                self._close_generation_stream(stream, request_id, finished),
+                original_error=sys.exc_info()[1],
+            )
 
     async def shutdown(self):
         """Shutdown the vLLM v1 engine. This kills child processes forked

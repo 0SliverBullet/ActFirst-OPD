@@ -44,7 +44,22 @@ def extract_metrics(metrics, benchmark, counts=None):
         finished = metric_value(metrics, prefix + "finished_task_count")
         if finished != expected:
             raise ValueError(f"Incomplete {taskset}: {finished:g}/{expected} tasks")
+        executed = metric_value(metrics, prefix + "execution_success_task_count")
+        failed = metric_value(metrics, prefix + "failed_task_count")
+        if executed != expected or failed != 0:
+            raise ValueError(
+                f"Failed {taskset} execution: {executed:g}/{expected} tasks, {failed:g} failures"
+            )
         success_name = "env_success" if benchmark == "scienceworld" else "env_done"
+        required = [success_name, "env_rounds"]
+        if benchmark != "alfworld":
+            required.append("score")
+        for name in required:
+            valid = metric_value(metrics, prefix + name + "/valid_task_count")
+            if valid != expected:
+                raise ValueError(
+                    f"Incomplete {taskset}/{name}: {valid:g}/{expected} valid task values"
+                )
         success = metric_value(metrics, prefix + success_name)
         rounds = metric_value(metrics, prefix + "env_rounds")
         if not 0 <= success <= 1 or not 0 <= rounds <= (15 if benchmark == "webshop" else 30):

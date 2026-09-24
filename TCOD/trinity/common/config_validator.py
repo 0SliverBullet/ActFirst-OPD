@@ -1,6 +1,7 @@
 import math
 import os
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from datetime import datetime
 
 import ray
@@ -301,7 +302,9 @@ class AlgorithmConfigValidator(ConfigValidator):
             fn_cls = registry.get(getattr(config.algorithm, name))
             if fn_cls is None:
                 raise ValueError(f"Invalid {name}: {getattr(config.algorithm, name)}")
-            set_if_none(config.algorithm, args_attr, fn_cls.default_args())
+            args = deepcopy(fn_cls.default_args())
+            args.update(getattr(config.algorithm, args_attr) or {})
+            setattr(config.algorithm, args_attr, args)
             return fn_cls
 
         check_and_set("sample_strategy", SAMPLE_STRATEGY, "sample_strategy_args")

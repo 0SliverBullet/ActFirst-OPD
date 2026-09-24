@@ -8,6 +8,7 @@ import os
 import time
 import traceback
 from collections import deque
+from numbers import Real
 from typing import List, Optional
 
 import ray
@@ -449,7 +450,7 @@ class Explorer:
                     await self.sync_weight()
             except Exception:
                 self.logger.error(f"Error in Explorer: {traceback.format_exc()}")
-                break
+                raise
         self.logger.info(
             f"--------------------\n> Explorer ({self.config.explorer.name}) finished.\n--------------------"
         )
@@ -656,24 +657,49 @@ class Explorer:
             return
         step = step or self.explore_step_num
         metric = {}
+        execution_errors = []
         while self.pending_eval_tasks:
             eval_step, eval_task_name = self.pending_eval_tasks[0]
             if eval_step != step:
                 return
             self.pending_eval_tasks.popleft()
-            statuses, _ = await self.scheduler.get_results(batch_id=f"{step}/{eval_task_name}")
-            metric[f"{prefix}/{eval_task_name}/finished_task_count"] = len(statuses)
+            batch_id = f"{step}/{eval_task_name}"
+            scheduled = self.scheduler.task_num_map.get(batch_id, 0)
+            statuses, _ = await self.scheduler.get_results(batch_id=batch_id)
+            taskset_prefix = f"{prefix}/{eval_task_name}"
+            successful = sum(status.ok for status in statuses)
+            failed = len(statuses) - successful
+            metric[f"{taskset_prefix}/finished_task_count"] = len(statuses)
+            metric[f"{taskset_prefix}/execution_success_task_count"] = successful
+            metric[f"{taskset_prefix}/failed_task_count"] = failed
+            task_metrics = [
+                status.metrics[0] if len(status.metrics) == 1 else {}
+                for status in statuses
+                if status.ok
+            ]
             metric.update(
                 gather_eval_metrics(
-                    [status.metrics[0] for status in statuses],
-                    f"{prefix}/{eval_task_name}",
+                    task_metrics,
+                    taskset_prefix,
                     detailed_stats=self.detailed_stats,
                 )
             )
+            for key in {key for values in task_metrics for key in values}:
+                metric[f"{taskset_prefix}/{key}/valid_task_count"] = sum(
+                    isinstance(values.get(key), Real) and math.isfinite(values[key])
+                    for values in task_metrics
+                )
+            if failed or len(statuses) != scheduled:
+                execution_errors.append(
+                    f"{eval_task_name}: {successful}/{scheduled} tasks executed successfully, "
+                    f"{failed} failed, {scheduled - len(statuses)} missing"
+                )
         if self.eval_start_time is not None:
             metric.update({"time/eval": time.time() - self.eval_start_time})
             self.eval_start_time = None
         self.monitor.log(metric, step)
+        if execution_errors and self.config.mode == "bench":
+            raise RuntimeError("Incomplete benchmark execution: " + "; ".join(execution_errors))
 
     async def shutdown(self) -> None:
         if self.scheduler:

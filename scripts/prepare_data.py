@@ -177,9 +177,10 @@ def coverage(assets: list[dict]) -> dict:
                 "reference_tasks": len(reference_keys),
                 "missing_tasks": len(missing),
             }
-            expected_missing = 161 if benchmark == "alfworld" and asset["role"] == "reference" else 0
-            if len(missing) != expected_missing:
-                raise ValueError(f"Unexpected reference coverage: {asset['path']}")
+            if missing:
+                raise ValueError(
+                    f"Missing references for {len(missing)} training tasks: {asset['path']}"
+                )
     return result
 
 

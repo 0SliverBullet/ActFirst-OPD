@@ -8,7 +8,6 @@ It commits the student action before generating delayed reasoning.
 import time
 import re
 import json
-import asyncio
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -16,6 +15,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from trinity.common.experience import Experience
 from trinity.common.models.model import ModelWrapper
+from trinity.common.models.action_first import (
+    action_first_generation_scope,
+    create_action_first_task,
+)
 from trinity.common.workflows import WORKFLOWS, Task
 from trinity.common.workflows.envs.TCOD.alfworld.OPD_workflow import (
     OnPolicyDistillVerlAgentAlfworldWorkflow,
@@ -335,6 +338,7 @@ class ActionFirstOpdAlfworldWorkflow(OnPolicyDistillVerlAgentAlfworldWorkflow):
             env.close()
             self._stage_log("ACTION_FIRST_EPISODE_ENV_CLOSED")
 
+    @action_first_generation_scope
     async def _run_episode(self, env) -> List[Experience]:
         episode_start = time.time()
         self._stage_log("ACTION_FIRST_EPISODE_RESET_START")
@@ -483,7 +487,7 @@ class ActionFirstOpdAlfworldWorkflow(OnPolicyDistillVerlAgentAlfworldWorkflow):
                 admissible_actions=admissible_commands,
                 turn=r + 1,
             )
-            delayed_reasoning_task = asyncio.create_task(
+            delayed_reasoning_task = create_action_first_task(
                 self._generate_delayed_reasoning_response(
                     turn=r + 1,
                     messages=delayed_reasoning_messages,

@@ -17,6 +17,7 @@ algorithm:
     lr: 1.0e-06
   loss_agg_mode: seq-mean-token-mean
   policy_loss_fn_args:
+    clip_range: 0.2
     loss_agg_mode: seq-mean-token-mean
 model:
   model_path: ${STUDENT_MODEL}
@@ -51,7 +52,7 @@ buffer:
         invalid_state_patience: 0
         action_completion_reference_path: ${DATA_ROOT}/alfworld/reference.jsonl
         action_completion_index_path: ${DATA_ROOT}/alfworld/reference.jsonl.action_completion_index.json
-        action_completion_reference_strict: false
+        action_completion_reference_strict: true
     eval_tasksets:
     - name: alfworld_eval_seen
       storage_type: file

@@ -14,6 +14,25 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def checkpoint_export_complete(directory):
+    """Require exported weights, including every shard named by an index."""
+    try:
+        for index_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+            index = directory / index_name
+            if index.exists():
+                weight_map = json.loads(index.read_text())["weight_map"]
+                if not isinstance(weight_map, dict) or not weight_map:
+                    return False
+                shards = {directory / name for name in weight_map.values()}
+                return all(path.is_file() and path.stat().st_size > 0 for path in shards)
+        return any(
+            path.is_file() and path.stat().st_size > 0
+            for path in (directory / "model.safetensors", directory / "pytorch_model.bin")
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def validate(config, require_files=False):
     if config.get("mode", "both") != "both":
         raise ValueError("Training requires mode: both")
@@ -71,13 +90,27 @@ def main():
     with (run_dir / "training.log").open("w") as log:
         process = subprocess.run(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
     elapsed = time.monotonic() - start
-    # Upstream launcher can log an actor failure but return zero: require the
-    # final exported model before classifying a run as complete.
+    # A checkpoint directory alone does not certify a successful final update.
     checkpoints = list((run_dir / "checkpoints").glob("**/global_step_250/actor/huggingface/config.json"))
-    complete = process.returncode == 0 and bool(checkpoints)
+    completed_checkpoints = []
+    for checkpoint in checkpoints:
+        marker = checkpoint.parents[3] / "training_complete.json"
+        try:
+            completion = json.loads(marker.read_text())
+            if (
+                completion.get("complete") is True
+                and completion.get("completed_updates") == config["trainer"]["total_steps"]
+                and completion.get("expected_updates") == config["trainer"]["total_steps"]
+                and completion.get("finished_unix", 0) >= started
+                and checkpoint_export_complete(checkpoint.parent)
+            ):
+                completed_checkpoints.append(checkpoint)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    complete = process.returncode == 0 and bool(completed_checkpoints)
     report = dict(complete=complete, process_exit_code=process.returncode,
         training_wall_clock_seconds=elapsed, process_started_unix=started,
-        window="training process launch to exit", final_checkpoints=[str(p.parent) for p in checkpoints])
+        window="training process launch to exit", final_checkpoints=[str(p.parent) for p in completed_checkpoints])
     (run_dir / "training_summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     return 0 if complete else (process.returncode or 1)

@@ -4,6 +4,7 @@ import asyncio
 import copy
 import re
 import socket
+import uuid
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -18,7 +19,12 @@ from torch import Tensor
 from trinity.common.config import InferenceModelConfig
 from trinity.common.constants import RunningStatus
 from trinity.common.experience import Experience
-from trinity.common.models.action_first import ActionFirstCommit
+from trinity.common.models.action_first import (
+    ActionFirstCommit,
+    track_action_first_stream,
+    untrack_action_first_stream,
+    wait_for_generation_cleanup,
+)
 from trinity.common.models.utils import get_action_mask_method
 from trinity.utils.log import get_logger
 
@@ -592,7 +598,28 @@ class ModelWrapper:
     async def chat_async(self, messages: List[dict], **kwargs) -> List[Experience]:
         """Generate a list of experiences from a list of messages in async."""
         lora_request = await self.get_lora_request_async()
-        return await self.model.chat.remote(messages, lora_request=lora_request, **kwargs)
+        return await self._await_generation(
+            self.model.chat.remote(messages, lora_request=lora_request, **kwargs)
+        )
+
+    @staticmethod
+    async def _await_generation(request):
+        """Propagate local cancellation to the Ray actor and drain its request."""
+        pending = asyncio.ensure_future(request)
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError as exc:
+            async def cancel_and_drain():
+                try:
+                    ray.cancel(request)
+                except Exception:
+                    pending.cancel()
+                    raise
+                finally:
+                    await asyncio.gather(pending, return_exceptions=True)
+
+            await wait_for_generation_cleanup(cancel_and_drain(), original_error=exc)
+            raise
 
     async def start_action_first_chat_async(
         self,
@@ -605,22 +632,47 @@ class ModelWrapper:
         if not self.engine_type.startswith("vllm"):
             raise RuntimeError("Action-first streaming is only supported for vLLM models.")
         lora_request = await self.get_lora_request_async()
-        return await self.model.start_action_first_chat.remote(
-            messages,
-            assistant_prefix=assistant_prefix,
-            action_end=action_end,
-            lora_request=lora_request,
-            **kwargs,
-        )
+        stream_id = f"action-first-{uuid.uuid4().hex}"
+        track_action_first_stream(self, stream_id)
+        try:
+            return await self._await_generation(
+                self.model.start_action_first_chat.remote(
+                    messages,
+                    assistant_prefix=assistant_prefix,
+                    action_end=action_end,
+                    lora_request=lora_request,
+                    stream_id=stream_id,
+                    **kwargs,
+                )
+            )
+        except BaseException as exc:
+            await wait_for_generation_cleanup(
+                self.abort_action_first_chat_async(stream_id), original_error=exc
+            )
+            raise
 
     async def finish_action_first_chat_async(self, stream_id: str) -> Experience:
         """Return the final Experience for a previously committed action-first stream."""
         if not self.engine_type.startswith("vllm"):
             raise RuntimeError("Action-first streaming is only supported for vLLM models.")
-        result = await self.model.finish_action_first_chat.remote(stream_id)
+        try:
+            result = await self._await_generation(
+                self.model.finish_action_first_chat.remote(stream_id)
+            )
+        except BaseException as exc:
+            await wait_for_generation_cleanup(
+                self.abort_action_first_chat_async(stream_id), original_error=exc
+            )
+            raise
+        untrack_action_first_stream(self, stream_id)
         if self.enable_history:
             self._record_history(result)
         return result
+
+    async def abort_action_first_chat_async(self, stream_id: str) -> None:
+        """Release a fast stream that the episode will no longer collect."""
+        await self.model.abort_action_first_chat.remote(stream_id)
+        untrack_action_first_stream(self, stream_id)
 
     async def encode_text_async(self, text: str, add_special_tokens: bool = False) -> List[int]:
         """Tokenize text on the remote inference model."""
