@@ -1,0 +1,149 @@
+# Render with scripts/configure.py before launching.
+project: ActFirst-OPD
+name: ${RUN_NAME}
+checkpoint_root_dir: ${RUN_DIR}/checkpoints
+continue_from_checkpoint: false
+algorithm:
+  sample_strategy: staleness_control
+  sample_strategy_args:
+    max_staleness: 2
+  algorithm_type: on_policy_distill
+  advantage_fn: multi_turn_opd
+  repeat_times: 1
+  advantage_fn_args:
+    kl_coef: 1.0
+  optimizer:
+    lr: 1.0e-06
+  policy_loss_fn: ppo
+  policy_loss_fn_args:
+    clip_range: 0.2
+    clip_ratio_c: 3.0
+    loss_agg_mode: seq-mean-token-mean
+  loss_agg_mode: seq-mean-token-mean
+model:
+  model_path: ${STUDENT_MODEL}
+  max_prompt_tokens: 10240
+  max_response_tokens: 512
+  max_model_len: 10752
+  enable_prompt_truncation: true
+cluster:
+  node_num: 1
+  gpu_per_node: 8
+buffer:
+  total_steps: 500
+  batch_size: 16
+  train_batch_size: 64
+  explorer_input:
+    taskset:
+      name: webshop-actfirst
+      storage_type: file
+      path: ${DATA_ROOT}/webshop/train.jsonl
+      split: train
+      format:
+        prompt_key: task_id
+      rollout_args:
+        temperature: 1.0
+        logprobs: 0
+        thinking_budget_tokens: 384
+        thinking_budget_action_reserve_tokens: 128
+      workflow_args:
+        temperature: 1.0
+        max_env_steps: 15
+        action_completion_reference_path: ${DATA_ROOT}/webshop/reference.jsonl
+        action_completion_index_path: ${DATA_ROOT}/webshop/reference.jsonl.action_completion_index.json
+        action_completion_reference_strict: true
+        invalid_state_patience: 0
+      task_selector:
+        selector_type: sequential
+    eval_tasksets:
+    - name: webshop_eval
+      storage_type: file
+      path: ${DATA_ROOT}/webshop/test.jsonl
+      split: test
+      total_steps: 100
+      repeat_times: 1
+      task_selector:
+        selector_type: sequential
+        seed: 42
+      format:
+        prompt_key: task_id
+      rollout_args:
+        temperature: 0.4
+        seed: 42
+        logprobs: 0
+        max_prompt_tokens: 20480
+        max_response_tokens: 2048
+        thinking_budget_tokens: 1920
+        thinking_budget_action_reserve_tokens: 128
+      workflow_args:
+        temperature: 0.4
+        max_env_steps: 15
+    default_workflow_type: action_completion_opd_webshop_workflow
+  trainer_input:
+    experience_buffer:
+      name: ${RUN_NAME}-buffer
+      storage_type: queue
+      path: sqlite:///${RUN_DIR}/buffer/experiences.db
+      max_read_timeout: 1800
+  cache_dir: ${RUN_DIR}/buffer
+explorer:
+  eval_interval: 0
+  runner_per_model: 4
+  max_timeout: 3600
+  rollout_model:
+    engine_num: 4
+    tensor_parallel_size: 1
+    enable_thinking: true
+    enable_prefix_caching: false
+    enforce_eager: true
+    dtype: bfloat16
+    seed: 42
+    gpu_memory_utilization: 0.7
+    enable_chunked_prefill: true
+    model_path: ${STUDENT_MODEL}
+    max_model_len: 10752
+    max_prompt_tokens: 10240
+    max_response_tokens: 512
+  auxiliary_models:
+  - model_path: ${TEACHER_MODEL}
+    engine_num: 2
+    tensor_parallel_size: 1
+    enable_thinking: true
+    enable_prefix_caching: false
+    enforce_eager: true
+    dtype: bfloat16
+    seed: 42
+    max_model_len: 10752
+    max_prompt_tokens: 10240
+    max_response_tokens: 512
+    gpu_memory_utilization: 0.7
+  env_vars:
+    CAUSAL_OPD_PROGRESS_LOG: ${RUN_DIR}/progress.log
+    ACTFIRST_DATA_ROOT: ${DATA_ROOT}
+    PYTHONPATH: ${PYTHONPATH}
+    HF_HOME: ${CACHE_DIR}/huggingface
+    TMPDIR: ${TMP_DIR}
+    RAY_TMPDIR: ${RAY_TMP_DIR}
+    WEBSHOP_PATH: ${WEBSHOP_PATH}
+    WEBSHOP_GOAL_SEED: '233'
+  max_retry_times: 0
+  concurrent_mode: asynchronous
+synchronizer:
+  sync_method: nccl
+  sync_style: dynamic_by_explorer
+  sync_interval: 1
+  sync_timeout: 3600
+trainer:
+  total_steps: 250
+  save_interval: 250
+  grad_clip: 1.0
+  use_dynamic_bsz: true
+  max_token_len_per_gpu: 16384
+  ulysses_sequence_parallel_size: 2
+  save_hf_checkpoint: last
+  fix_actor_microbatch_loss_scale: false
+monitor:
+  monitor_type: tensorboard
+  cache_dir: ${RUN_DIR}/metrics
+group: webshop
+mode: both
